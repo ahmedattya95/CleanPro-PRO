@@ -1,0 +1,13 @@
+# Build outputs
+*.exe
+*.zip
+release/
+CleanPro PRO Portable/
+
+# Local app data (stats, settings, backups)
+CleanPro-Data/
+
+# Generated / scratch
+installer/*.generated.ps1
+installer/keys.txt
+*.bak
