@@ -1,7 +1,7 @@
 ﻿# CleanPro PRO - منظف ومُسرّع ويندوز
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
 # الأوامر دي بتتنادى من أزرار الواجهة، وجوه event handlers الـ PowerShell مبيحمّلش الموديولات لوحده
-Import-Module Microsoft.PowerShell.Utility, DnsClient, Defender -ErrorAction SilentlyContinue
+foreach ($m in "DnsClient", "Defender") { try { Import-Module $m -ErrorAction Stop -WarningAction SilentlyContinue 3>$null } catch { } }
 
 # ---------- عناصر الواجهة المرسومة (C#) ----------
 $ControlsCs = @'
@@ -323,7 +323,7 @@ catch { $DataDir = Join-Path $R "CleanPro"; if (-not (Test-Path $DataDir)) { New
 $StatsFile = Join-Path $DataDir "stats.json"; $StartupBackup = Join-Path $DataDir "startup-backup.json"
 
 # ---------- التحديث التلقائي ----------
-$AppVersion = "3.3.0"
+$AppVersion = "3.3.1"
 # رابط ملف version.json على الإنترنت. ممكن تغيّره من غير إعادة بناء بملف update-url.txt جنب البرنامج
 $UpdateUrl = "https://github.com/ahmedattya95/CleanPro-PRO/releases/latest/download/version.json"
 $urlFile = Join-Path $AppDir "update-url.txt"; if (Test-Path $urlFile) { $UpdateUrl = (Get-Content $urlFile -Raw).Trim() }
