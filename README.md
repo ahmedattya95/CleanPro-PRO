@@ -69,3 +69,8 @@ powershell -STA -ExecutionPolicy Bypass -File .\CleanProPro.ps1
 اكتب النص بالعربي عادي في `CleanProPro.ps1`، وبعدين:
 1. شغّل `installer/i18n-wrap.ps1 -Path CleanProPro.ps1 -KeysOut installer/keys.txt`، وده بيلف أي نص عربي جديد بالدالة `T`.
 2. ضيف الترجمة في `installer/dict-en.txt` وفي قاموس `$Dict` جوه `CleanProPro.ps1`.
+
+## الرخصة / License
+
+[MIT](LICENSE): تقدر تستخدم الكود وتعدّله وتوزّعه بحرية، بشرط تسيب ملف الرخصة معاه.
+
