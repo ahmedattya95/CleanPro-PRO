@@ -196,3 +196,8 @@
 "هيتم نقل {0} ملف لسلة المحذوفات. متأكد؟" = "{0} file(s) will be moved to the Recycle Bin. Continue?"
 "وقّف البرامج اللي بتفتح مع الويندوز عشان الجهاز يقوم أسرع" = "Disable programs that start with Windows for a faster boot"
 "CleanPro PRO - تقرير مواصفات الجهاز`r`n" = "CleanPro PRO - System Specs Report`r`n"
+"مستخدمة" = "used"
+"فاضية" = "free"
+"من " = "of "
+"فحص وتنظيف سريع" = "Quick scan and clean"
+"إجمالي ما تم توفيره" = "Total space freed"

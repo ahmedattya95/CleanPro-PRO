@@ -1,5 +1,312 @@
 ﻿# CleanPro PRO - منظف ومُسرّع ويندوز
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
+# الأوامر دي بتتنادى من أزرار الواجهة، وجوه event handlers الـ PowerShell مبيحمّلش الموديولات لوحده
+Import-Module Microsoft.PowerShell.Utility, DnsClient, Defender -ErrorAction SilentlyContinue
+
+# ---------- عناصر الواجهة المرسومة (C#) ----------
+$ControlsCs = @'
+// CleanPro PRO - custom WinForms controls (compiled at startup with Add-Type)
+// C# 5 only (Windows PowerShell 5.1 / .NET Framework compiler).
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace CPUI
+{
+    public static class Gfx
+    {
+        [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
+        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+
+        public static GraphicsPath Round(RectangleF r, float rad)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = rad * 2;
+            if (d <= 0 || r.Width < d || r.Height < d) { p.AddRectangle(r); return p; }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+        public static Color Mix(Color a, Color b, float t)
+        {
+            return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+        }
+        // true when Windows already mirrors this control (RightToLeftLayout); then we draw as LTR
+        public static bool Mirrored(Control c)
+        {
+            return c.IsHandleCreated && (GetWindowLong(c.Handle, -20) & 0x400000) != 0;
+        }
+        // RTL that we must handle ourselves (not mirrored by Windows)
+        public static bool ManualRtl(Control c) { return c.RightToLeft == RightToLeft.Yes && !Mirrored(c); }
+        public static TextFormatFlags Dir(Control c) { return c.RightToLeft == RightToLeft.Yes ? TextFormatFlags.RightToLeft : TextFormatFlags.Default; }
+        public static void DarkTitleBar(IntPtr h, bool dark)
+        {
+            int v = dark ? 1 : 0;
+            try { DwmSetWindowAttribute(h, 20, ref v, 4); } catch { }
+        }
+        public static void Buffer(Control c)
+        {
+            typeof(Control).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).SetValue(c, true, null);
+        }
+    }
+
+    // Main window: composited painting removes flicker when switching pages
+    public class AppForm : Form
+    {
+        public static bool Composited = true;
+        protected override CreateParams CreateParams
+        {
+            get { CreateParams cp = base.CreateParams; if (Composited) cp.ExStyle |= 0x02000000; return cp; }
+        }
+    }
+
+    public class BufferedPanel : Panel
+    {
+        public BufferedPanel()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+        }
+    }
+
+    // Rounded card. BackColor = page colour (shows in the corners), Fill = card colour.
+    public class Card : BufferedPanel
+    {
+        public int Radius = 14;
+        public Color Fill = Color.FromArgb(34, 37, 46);
+        public Card() { SetStyle(ControlStyles.ResizeRedraw, true); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(BackColor);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath p = Gfx.Round(new RectangleF(0, 0, Width - 1, Height - 1), Radius))
+            using (SolidBrush b = new SolidBrush(Fill)) e.Graphics.FillPath(b, p);
+            base.OnPaint(e);
+        }
+    }
+
+    // Circular gauge (270° arc) with the percentage in the middle
+    public class Gauge : Control
+    {
+        int _v;
+        public int Value { get { return _v; } set { _v = Math.Max(0, Math.Min(100, value)); Invalidate(); } }
+        public Color Track = Color.FromArgb(60, 60, 70);
+        public Color Bar = Color.FromArgb(0, 200, 120);
+        public Color TextColor = Color.White;
+        public Color SubColor = Color.Gray;
+        public string Sub = "";
+        public float Thickness = 11;
+        protected override AccessibleObject CreateAccessibilityInstance() { return new GaugeAcc(this); }
+        class GaugeAcc : Control.ControlAccessibleObject
+        {
+            Gauge o;
+            public GaugeAcc(Gauge g) : base(g) { o = g; }
+            public override AccessibleRole Role { get { return AccessibleRole.ProgressBar; } }
+            public override string Value { get { return o.Value + "%"; } }
+        }
+        public Gauge()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float s = Math.Min(Width, Height) - Thickness - 2;
+            RectangleF r = new RectangleF((Width - s) / 2f, (Height - s) / 2f, s, s);
+            using (Pen p = new Pen(Track, Thickness)) { p.StartCap = LineCap.Round; p.EndCap = LineCap.Round; g.DrawArc(p, r, 135, 270); }
+            if (_v > 0)
+                using (Pen p = new Pen(Bar, Thickness)) { p.StartCap = LineCap.Round; p.EndCap = LineCap.Round; g.DrawArc(p, r, 135, 270f * _v / 100f); }
+            Rectangle tr = new Rectangle(0, (int)(Height / 2f - s * 0.22f), Width, (int)(s * 0.36f));
+            using (Font f = new Font("Segoe UI Semibold", Math.Max(9f, s / 5.2f)))
+                TextRenderer.DrawText(g, _v + "%", f, tr, TextColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            if (!string.IsNullOrEmpty(Sub))
+            {
+                Rectangle sr = new Rectangle(0, (int)(Height / 2f + s * 0.16f), Width, (int)(s * 0.2f));
+                using (Font f = new Font("Segoe UI", Math.Max(7.5f, s / 14f)))
+                    TextRenderer.DrawText(g, Sub, f, sr, SubColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | Gfx.Dir(this));
+            }
+        }
+    }
+
+    // Thin rounded progress bar (same Value/Maximum API as ProgressBar)
+    public class FlatBar : Control
+    {
+        int _v, _m = 100;
+        public int Value { get { return _v; } set { _v = Math.Max(0, Math.Min(_m, value)); Invalidate(); } }
+        public int Maximum { get { return _m; } set { _m = Math.Max(1, value); if (_v > _m) _v = _m; Invalidate(); } }
+        public Color Track = Color.FromArgb(60, 60, 70);
+        public Color Bar = Color.FromArgb(0, 200, 120);
+        public FlatBar()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float rad = (Height - 1) / 2f;
+            using (GraphicsPath p = Gfx.Round(new RectangleF(0, 0, Width - 1, Height - 1), rad))
+            using (SolidBrush b = new SolidBrush(Track)) g.FillPath(b, p);
+            float w = (Width - 1) * (float)_v / _m;
+            if (w >= 1)
+            {
+                float x = Gfx.ManualRtl(this) ? Width - 1 - w : 0;
+                using (GraphicsPath p = Gfx.Round(new RectangleF(x, 0, Math.Max(w, Height - 1), Height - 1), rad))
+                using (SolidBrush b = new SolidBrush(Bar)) g.FillPath(b, p);
+            }
+        }
+    }
+
+    // Rounded button with hover / pressed states
+    public class FlatButton : Button
+    {
+        public int Radius = 10;
+        bool _hot, _down;
+        public FlatButton()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            FlatStyle = FlatStyle.Flat; FlatAppearance.BorderSize = 0; Cursor = Cursors.Hand; TextAlign = ContentAlignment.MiddleCenter;
+        }
+        Color Corner()
+        {
+            if (Parent == null) return BackColor;
+            Card c = Parent as Card; return c != null ? c.Fill : Parent.BackColor;
+        }
+        protected override void OnMouseEnter(EventArgs e) { _hot = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hot = false; _down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { _down = true; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { _down = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Color corner = Corner();
+            g.Clear(corner);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color fill = BackColor;
+            if (!Enabled) fill = Gfx.Mix(BackColor, corner, 0.55f);
+            else if (_down) fill = Gfx.Mix(BackColor, Color.Black, 0.18f);
+            else if (_hot) fill = Gfx.Mix(BackColor, Color.White, 0.14f);
+            using (GraphicsPath p = Gfx.Round(new RectangleF(0, 0, Width - 1, Height - 1), Radius))
+            using (SolidBrush b = new SolidBrush(fill)) g.FillPath(b, p);
+            TextFormatFlags f = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | Gfx.Dir(this);
+            bool right = TextAlign == ContentAlignment.MiddleRight || TextAlign == ContentAlignment.TopRight || TextAlign == ContentAlignment.BottomRight;
+            bool left = TextAlign == ContentAlignment.MiddleLeft || TextAlign == ContentAlignment.TopLeft || TextAlign == ContentAlignment.BottomLeft;
+            if (Gfx.Mirrored(this)) { bool t = right; right = left; left = t; }
+            if (right) f |= TextFormatFlags.Right; else if (left) f |= TextFormatFlags.Left; else f |= TextFormatFlags.HorizontalCenter;
+            Rectangle tr = new Rectangle(14, 0, Width - 28, Height);
+            TextRenderer.DrawText(g, Text, Font, tr, Enabled ? ForeColor : Gfx.Mix(ForeColor, corner, 0.4f), f);
+        }
+    }
+
+    // Sidebar item: icon glyph + text, hover and an accent bar when active
+    public class NavItem : Control
+    {
+        public string Glyph = "";
+        public string IconFont = "Segoe MDL2 Assets";
+        bool _active, _hot;
+        public bool Active { get { return _active; } set { _active = value; Invalidate(); } }
+        public Color Accent = Color.FromArgb(0, 200, 120);
+        public Color Muted = Color.Gray;
+        public Color HoverBack = Color.FromArgb(40, 40, 50);
+        public Color ActiveBack = Color.FromArgb(40, 40, 50);
+        public NavItem()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+        }
+        public void PerformClick() { OnClick(EventArgs.Empty); }
+        protected override AccessibleObject CreateAccessibilityInstance() { return new NavAcc(this); }
+        class NavAcc : Control.ControlAccessibleObject
+        {
+            NavItem o;
+            public NavAcc(NavItem n) : base(n) { o = n; }
+            public override AccessibleRole Role { get { return AccessibleRole.PushButton; } }
+            public override string Name { get { return o.Text; } }
+            public override string DefaultAction { get { return "Press"; } }
+            public override AccessibleStates State { get { return base.State | (o.Active ? AccessibleStates.Selected : AccessibleStates.None); } }
+            public override void DoDefaultAction() { o.PerformClick(); }
+        }
+        protected override void OnMouseEnter(EventArgs e) { _hot = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hot = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            bool rtl = Gfx.ManualRtl(this);
+            RectangleF pill = new RectangleF(10, 3, Width - 20, Height - 6);
+            if (_active || _hot)
+                using (GraphicsPath p = Gfx.Round(pill, 10))
+                using (SolidBrush b = new SolidBrush(_active ? ActiveBack : HoverBack)) g.FillPath(b, p);
+            if (_active)
+            {
+                float bx = rtl ? Width - 14 : 10;
+                using (GraphicsPath p = Gfx.Round(new RectangleF(bx, 13, 4, Height - 26), 2))
+                using (SolidBrush b = new SolidBrush(Accent)) g.FillPath(b, p);
+            }
+            Color ic = _active ? Accent : Muted;
+            Color tc = _active ? Accent : ForeColor;
+            Rectangle iconR = rtl ? new Rectangle(Width - 58, 0, 34, Height) : new Rectangle(24, 0, 34, Height);
+            Rectangle textR = rtl ? new Rectangle(14, 0, Width - 76, Height) : new Rectangle(62, 0, Width - 76, Height);
+            using (Font f = new Font(IconFont, 12f))
+                TextRenderer.DrawText(g, Glyph, f, iconR, ic, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            TextFormatFlags tf = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | Gfx.Dir(this);
+            tf |= rtl ? TextFormatFlags.Right : TextFormatFlags.Left;
+            using (Font f = new Font(Font, _active ? FontStyle.Bold : FontStyle.Regular))
+                TextRenderer.DrawText(g, Text, f, textR, tc, tf);
+        }
+    }
+
+    // ListView with themed header, taller rows, no flicker; the last column fills the width
+    public class ThemedList : ListView
+    {
+        public Color HeaderBack = Color.FromArgb(40, 40, 50);
+        public Color HeaderFore = Color.Gray;
+        public Color Line = Color.FromArgb(60, 60, 70);
+        bool _fitting;
+        public ThemedList()
+        {
+            OwnerDraw = true; DoubleBuffered = true; View = View.Details; FullRowSelect = true;
+            BorderStyle = BorderStyle.None; HeaderStyle = ColumnHeaderStyle.Nonclickable;
+            ImageList il = new ImageList(); il.ImageSize = new Size(1, 28); SmallImageList = il;
+        }
+        protected override void OnDrawColumnHeader(DrawListViewColumnHeaderEventArgs e)
+        {
+            using (SolidBrush b = new SolidBrush(HeaderBack)) e.Graphics.FillRectangle(b, e.Bounds);
+            using (Pen p = new Pen(Line)) e.Graphics.DrawLine(p, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+            Rectangle r = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, e.Bounds.Width - 16, e.Bounds.Height);
+            TextFormatFlags f = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.Left | Gfx.Dir(this);
+            using (Font fnt = new Font(Font, FontStyle.Bold)) TextRenderer.DrawText(e.Graphics, e.Header.Text, fnt, r, HeaderFore, f);
+        }
+        protected override void OnDrawItem(DrawListViewItemEventArgs e) { e.DrawDefault = true; }
+        protected override void OnDrawSubItem(DrawListViewSubItemEventArgs e) { e.DrawDefault = true; }
+        public void FitLastColumn()
+        {
+            if (_fitting || Columns.Count == 0 || !IsHandleCreated) return;
+            _fitting = true;
+            try
+            {
+                int used = 0;
+                for (int i = 0; i < Columns.Count - 1; i++) used += Columns[i].Width;
+                int w = ClientSize.Width - used - 2;
+                if (w > 60) Columns[Columns.Count - 1].Width = w;
+            }
+            finally { _fitting = false; }
+        }
+        protected override void OnResize(EventArgs e) { base.OnResize(e); FitLastColumn(); }
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); FitLastColumn(); }
+    }
+}
+'@
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing, Accessibility -TypeDefinition $ControlsCs
 [System.Windows.Forms.Application]::EnableVisualStyles()
 Add-Type -Namespace CP -Name Native -MemberDefinition @'
 [DllImport("psapi.dll")] public static extern bool EmptyWorkingSet(System.IntPtr hProcess);
@@ -16,7 +323,7 @@ catch { $DataDir = Join-Path $R "CleanPro"; if (-not (Test-Path $DataDir)) { New
 $StatsFile = Join-Path $DataDir "stats.json"; $StartupBackup = Join-Path $DataDir "startup-backup.json"
 
 # ---------- التحديث التلقائي ----------
-$AppVersion = "3.2.1"
+$AppVersion = "3.3.0"
 # رابط ملف version.json على الإنترنت. ممكن تغيّره من غير إعادة بناء بملف update-url.txt جنب البرنامج
 $UpdateUrl = "https://github.com/ahmedattya95/CleanPro-PRO/releases/latest/download/version.json"
 $urlFile = Join-Path $AppDir "update-url.txt"; if (Test-Path $urlFile) { $UpdateUrl = (Get-Content $urlFile -Raw).Trim() }
@@ -34,6 +341,11 @@ $RTL = if ($IsRTL) { "Yes" } else { "No" }
 $I18nSrc = @"
 `$Lang = '$Lang'
 `$Dict = @{
+    "مستخدمة" = "used"
+    "فاضية" = "free"
+    "من " = "of "
+    "فحص وتنظيف سريع" = "Quick scan and clean"
+    "إجمالي ما تم توفيره" = "Total space freed"
     " ... (فحصت " = " ... (scanned "
     " ملف)" = " files)"
     " من " = " of "
@@ -333,41 +645,52 @@ function Get-CatFiles($cat) {
 function Get-RecycleSize { $sum = 0; try { foreach ($i in (New-Object -ComObject Shell.Application).NameSpace(10).Items()) { $sum += $i.Size } } catch {}; return $sum }
 
 # ---------- النافذة ----------
-$form = New-Object Windows.Forms.Form
+[CPUI.AppForm]::Composited = $true
+$form = New-Object CPUI.AppForm
 $form.Text = "CleanPro PRO"; $form.Size = New-Object Drawing.Size(1000, 660); $form.MinimumSize = $form.Size
 $form.StartPosition = "CenterScreen"
 try { $form.Icon = [Drawing.Icon]::ExtractAssociatedIcon([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) } catch {}; $form.BackColor = $C_BG; $form.ForeColor = $C_TEXT; $form.Font = F 10 $false
 $form.RightToLeft = $RTL; $form.RightToLeftLayout = $IsRTL
 
-$side = New-Object Windows.Forms.Panel; $side.Dock = $(if ($IsRTL) { "Right" } else { "Left" }); $side.Width = 210; $side.BackColor = $C_SIDE
+# في العربي الفورم معكوس (RightToLeftLayout)، فـ Dock Left بيظهر على اليمين
+$side = New-Object Windows.Forms.Panel; $side.Dock = "Left"; $side.Width = 230; $side.BackColor = $C_SIDE
 $form.Controls.Add($side)
-$content = New-Object Windows.Forms.Panel; $content.Dock = "Fill"; $content.Padding = New-Object Windows.Forms.Padding(20)
+$content = New-Object CPUI.BufferedPanel; $content.Dock = "Fill"; $content.Padding = New-Object Windows.Forms.Padding(26, 22, 26, 18); $content.BackColor = $C_BG
 $form.Controls.Add($content); $content.BringToFront()
 
-$logo = New-Object Windows.Forms.Label; $logo.Text = "CleanPro"; $logo.Font = F 20 $true; $logo.ForeColor = $C_GREEN
-$logo.AutoSize = $true; $logo.Location = New-Object Drawing.Point(20, 20); $side.Controls.Add($logo)
-$badge = New-Object Windows.Forms.Label; $badge.Text = " PRO "; $badge.Font = F 9 $true; $badge.BackColor = $C_ORANGE; $badge.ForeColor = $C_SIDE
-$badge.AutoSize = $true; $badge.Location = New-Object Drawing.Point(25, 62); $side.Controls.Add($badge)
+$IconFont = if ((New-Object Drawing.Font("Segoe Fluent Icons", 10)).Name -eq "Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" }
+function Glyph($hex) { [string][char][Convert]::ToInt32($hex, 16) }
+$logoIco = New-Object Windows.Forms.Label; $logoIco.Text = (Glyph "EA99"); $logoIco.Font = New-Object Drawing.Font($IconFont, 20); $logoIco.ForeColor = $C_GREEN
+$logoIco.AutoSize = $true; $logoIco.Location = New-Object Drawing.Point(22, 26); $side.Controls.Add($logoIco)
+$logo = New-Object Windows.Forms.Label; $logo.Text = "CleanPro"; $logo.Font = New-Object Drawing.Font("Segoe UI Semibold", 17); $logo.ForeColor = $C_TEXT
+$logo.AutoSize = $true; $logo.Location = New-Object Drawing.Point(56, 20); $side.Controls.Add($logo)
+$badge = New-Object Windows.Forms.Label; $badge.Text = " PRO "; $badge.Font = F 8 $true; $badge.BackColor = $C_GREEN; $badge.ForeColor = $C_SIDE
+$badge.AutoSize = $true; $badge.Location = New-Object Drawing.Point(60, 56); $side.Controls.Add($badge)
 
 $pages = @{}; $navButtons = @()
-function New-Page($name) { $p = New-Object Windows.Forms.Panel; $p.Size = New-Object Drawing.Size(714, 561); $p.Visible = $false; $content.Controls.Add($p); $p.Dock = "Fill"; $pages[$name] = $p; return $p }
+function New-Page($name) { $p = New-Object CPUI.BufferedPanel; $p.BackColor = $C_BG; $p.Size = New-Object Drawing.Size(714, 561); $p.Visible = $false; $content.Controls.Add($p); $p.Dock = "Fill"; $pages[$name] = $p; return $p }
 function Show-Page($name) {
+    $content.SuspendLayout()
     foreach ($k in $pages.Keys) { $pages[$k].Visible = ($k -eq $name) }
-    foreach ($b in $script:navButtons) { if ($b.Tag -eq $name) { $b.BackColor = $C_PANEL; $b.ForeColor = $C_GREEN } else { $b.BackColor = $C_SIDE; $b.ForeColor = $C_TEXT } }
+    $content.ResumeLayout()
+    foreach ($b in $script:navButtons) { $b.Active = ($b.Tag -eq $name) }
     if ($name -eq "home") { Update-Dashboard }
     if ($name -eq "specs" -and -not $script:SpecsLoaded) { $script:SpecsLoaded = $true; Load-Specs }
 }
-$y = 110
+$y = 100
+$NavIcons = @{ home = "E80F"; clean = "EA99"; boost = "E945"; uninstall = "E74D"; startup = "E7E8"; big = "E8B7"; specs = "E964"; tools = "E90F"; settings = "E713" }
 foreach ($n in @(@("home", (T "الرئيسية")), @("clean", (T "تنظيف الملفات")), @("boost", (T "تسريع الذاكرة")), @("uninstall", (T "إلغاء تثبيت البرامج")), @("startup", (T "برامج بدء التشغيل")), @("big", (T "الملفات الكبيرة")), @("specs", (T "معلومات الجهاز")), @("tools", (T "أدوات النظام")), @("settings", (T "الإعدادات")))) {
-    $b = New-Object Windows.Forms.Button; $b.Text = $n[1]; $b.Tag = $n[0]; $b.FlatStyle = "Flat"; $b.FlatAppearance.BorderSize = 0
-    $b.TextAlign = $(if ($IsRTL) { "MiddleRight" } else { "MiddleLeft" }); $b.Padding = New-Object Windows.Forms.Padding(12, 0, 12, 0); $b.Font = F 11 $false; $b.Size = New-Object Drawing.Size(210, 44); $b.Location = New-Object Drawing.Point(0, $y)
-    $b.ForeColor = $C_TEXT; $b.Cursor = "Hand"; $b.TabStop = $false; $b.Add_Click({ Show-Page $this.Tag; $form.ActiveControl = $null }); $side.Controls.Add($b); $navButtons += $b; $y += 46
+    $b = New-Object CPUI.NavItem; $b.Text = $n[1]; $b.Tag = $n[0]; $b.Glyph = (Glyph $NavIcons[$n[0]]); $b.IconFont = $IconFont
+    $b.Font = F 10.5 $false; $b.Size = New-Object Drawing.Size(230, 44); $b.Location = New-Object Drawing.Point(0, $y)
+    $b.BackColor = $C_SIDE; $b.ForeColor = $C_TEXT; $b.Muted = $C_MUTED; $b.Accent = $C_GREEN
+    $b.HoverBack = [CPUI.Gfx]::Mix($C_SIDE, $C_TEXT, 0.06); $b.ActiveBack = [CPUI.Gfx]::Mix($C_SIDE, $C_GREEN, 0.14)
+    $b.Add_Click({ Show-Page $this.Tag }); $side.Controls.Add($b); $navButtons += $b; $y += 46
 }
-$adm = New-Object Windows.Forms.Label; $adm.AutoSize = $true; $adm.Location = New-Object Drawing.Point(15, 575); $adm.Font = F 9 $false
+$adm = New-Object Windows.Forms.Label; $adm.AutoSize = $true; $adm.Location = New-Object Drawing.Point(22, 585); $adm.Font = F 9 $false
 if ($isAdmin) { $adm.Text = (T "● وضع المسؤول مفعّل"); $adm.ForeColor = $C_GREEN } else {
     $adm.Text = (T "● بدون صلاحيات مسؤول"); $adm.ForeColor = $C_ORANGE
-    $btnAdm = New-Object Windows.Forms.Button; $btnAdm.Text = (T "تشغيل كمسؤول"); $btnAdm.FlatStyle = "Flat"; $btnAdm.FlatAppearance.BorderSize = 0
-    $btnAdm.BackColor = $C_ORANGE; $btnAdm.ForeColor = $C_SIDE; $btnAdm.Font = F 10 $true; $btnAdm.Size = New-Object Drawing.Size(180, 34); $btnAdm.Location = New-Object Drawing.Point(15, 538); $btnAdm.Cursor = "Hand"
+    $btnAdm = New-Object CPUI.FlatButton; $btnAdm.Text = (T "تشغيل كمسؤول")
+    $btnAdm.BackColor = $C_ORANGE; $btnAdm.ForeColor = $C_SIDE; $btnAdm.Font = F 10 $true; $btnAdm.Size = New-Object Drawing.Size(196, 36); $btnAdm.Location = New-Object Drawing.Point(17, 542); $btnAdm.Cursor = "Hand"
     $btnAdm.Add_Click({
         $exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
         try {
@@ -380,60 +703,79 @@ if ($isAdmin) { $adm.Text = (T "● وضع المسؤول مفعّل"); $adm.For
 $side.Controls.Add($adm)
 
 function New-Title($page, $text, $sub) {
-    $t = New-Object Windows.Forms.Label; $t.Text = $text; $t.Font = F 18 $true; $t.AutoSize = $true; $t.Location = New-Object Drawing.Point(10, 5); $page.Controls.Add($t)
-    $s = New-Object Windows.Forms.Label; $s.Text = $sub; $s.ForeColor = $C_MUTED; $s.AutoSize = $true; $s.Location = New-Object Drawing.Point(12, 45); $page.Controls.Add($s)
+    $t = New-Object Windows.Forms.Label; $t.Text = $text; $t.Font = New-Object Drawing.Font("Segoe UI Semibold", 19); $t.AutoSize = $true; $t.Location = New-Object Drawing.Point(8, 0); $page.Controls.Add($t)
+    $s = New-Object Windows.Forms.Label; $s.Text = $sub; $s.ForeColor = $C_MUTED; $s.AutoSize = $true; $s.Location = New-Object Drawing.Point(11, 44); $page.Controls.Add($s)
     return $s
 }
 function New-Btn($page, $text, $x, $y, $color, $w) {
     if (-not $w) { $w = 170 }
-    $b = New-Object Windows.Forms.Button; $b.Text = $text; $b.Size = New-Object Drawing.Size($w, 44); $b.Location = New-Object Drawing.Point($x, $y)
-    $b.FlatStyle = "Flat"; $b.FlatAppearance.BorderSize = 0; $b.BackColor = $color; $b.ForeColor = [Drawing.Color]::White; $b.Font = F 10.5 $true; $b.Cursor = "Hand"
+    $b = New-Object CPUI.FlatButton; $b.Text = $text; $b.Size = New-Object Drawing.Size($w, 44); $b.Location = New-Object Drawing.Point($x, $y)
+    $b.BackColor = $color; $b.ForeColor = $(if ($color -eq $C_PANEL) { $C_TEXT } else { [Drawing.Color]::White }); $b.Font = F 10.5 $true
     $page.Controls.Add($b); return $b
 }
+function Set-ListTheme($lv) { $lv.HeaderBack = [CPUI.Gfx]::Mix($C_PANEL, $C_BG, 0.5); $lv.HeaderFore = $C_MUTED; $lv.Line = [CPUI.Gfx]::Mix($C_PANEL, $C_TEXT, 0.1) }
 function New-List($page, $y, $h, $cols) {
-    $lv = New-Object Windows.Forms.ListView; $lv.View = "Details"; $lv.FullRowSelect = $true; $lv.BorderStyle = "None"
+    $lv = New-Object CPUI.ThemedList; Set-ListTheme $lv
     $lv.BackColor = $C_PANEL; $lv.ForeColor = $C_TEXT; $lv.RightToLeftLayout = $IsRTL; $lv.Location = New-Object Drawing.Point(10, $y)
     $lv.Size = New-Object Drawing.Size(694, $h); $lv.Anchor = "Top,Bottom,Left,Right"
     foreach ($c in $cols) { [void]$lv.Columns.Add($c[0], $c[1]) }
-    $page.Controls.Add($lv); return $lv
+    $page.Controls.Add($lv); $lv.FitLastColumn(); return $lv
 }
-function New-Card($page, $x, $y, $title) {
-    $p = New-Object Windows.Forms.Panel; $p.BackColor = $C_PANEL; $p.Size = New-Object Drawing.Size(345, 150); $p.Location = New-Object Drawing.Point($x, $y); $page.Controls.Add($p)
-    $t = New-Object Windows.Forms.Label; $t.Text = $title; $t.ForeColor = $C_MUTED; $t.AutoSize = $true; $t.Location = New-Object Drawing.Point(15, 12); $p.Controls.Add($t)
-    $v = New-Object Windows.Forms.Label; $v.Font = F 20 $true; $v.AutoSize = $true; $v.Location = New-Object Drawing.Point(15, 40); $p.Controls.Add($v)
-    $pb = New-Object Windows.Forms.ProgressBar; $pb.Size = New-Object Drawing.Size(315, 14); $pb.Location = New-Object Drawing.Point(15, 95); $p.Controls.Add($pb)
-    $d = New-Object Windows.Forms.Label; $d.ForeColor = $C_MUTED; $d.AutoSize = $true; $d.Location = New-Object Drawing.Point(15, 118); $p.Controls.Add($d)
-    return @{ Value = $v; Bar = $pb; Detail = $d }
+function New-Card($page, $x, $y, $w, $h) {
+    $c = New-Object CPUI.Card; $c.BackColor = $C_BG; $c.Fill = $C_PANEL; $c.Size = New-Object Drawing.Size($w, $h); $c.Location = New-Object Drawing.Point($x, $y); $page.Controls.Add($c); return $c
 }
+function New-CardLabel($card, $text, $x, $y, $font, $color) {
+    $l = New-Object Windows.Forms.Label; $l.Text = $text; $l.AutoSize = $true; $l.BackColor = $card.Fill; $l.ForeColor = $color; $l.Location = New-Object Drawing.Point($x, $y)
+    if ($font) { $l.Font = $font }; $card.Controls.Add($l); return $l
+}
+function New-GaugeCard($page, $x, $y, $title, $glyph) {
+    $c = New-Card $page $x $y 330 200
+    [void](New-CardLabel $c (Glyph $glyph) 18 18 (New-Object Drawing.Font($IconFont, 13)) $C_GREEN)
+    [void](New-CardLabel $c $title 46 16 (New-Object Drawing.Font("Segoe UI Semibold", 11)) $C_TEXT)
+    $g = New-Object CPUI.Gauge; $g.Size = New-Object Drawing.Size(140, 140); $g.Location = New-Object Drawing.Point(14, 52); $g.BackColor = $c.Fill
+    $g.Track = [CPUI.Gfx]::Mix($C_PANEL, $C_TEXT, 0.1); $g.Bar = $C_GREEN; $g.TextColor = $C_TEXT; $g.SubColor = $C_MUTED; $c.Controls.Add($g)
+    $l1 = New-CardLabel $c "" 170 82 (New-Object Drawing.Font("Segoe UI Semibold", 14)) $C_TEXT
+    $l2 = New-CardLabel $c "" 172 116 $null $C_MUTED
+    $l3 = New-CardLabel $c "" 172 140 $null $C_MUTED
+    return @{ Card = $c; Gauge = $g; Big = $l1; Line1 = $l2; Line2 = $l3 }
+}
+function Get-LevelColor($pct) { if ($pct -gt 85) { $C_RED } elseif ($pct -gt 70) { $C_ORANGE } else { $C_GREEN } }
 
 # ========== الرئيسية ==========
 $pgHome = New-Page "home"
-[void](New-Title $pgHome (T "حالة الجهاز") (T "نظرة سريعة على أداء جهازك"))
-$cardDisk = New-Card $pgHome 10 80 (T "مساحة القرص C:")
-$cardRam  = New-Card $pgHome 375 80 (T "الذاكرة RAM")
-$cardStat = New-Card $pgHome 10 245 (T "♻  إجمالي ما تم توفيره")
-$cardSys  = New-Card $pgHome 375 245 (T "النظام")
-$btnQuick = New-Btn $pgHome (T "⚡ فحص وتنظيف سريع") 10 420 $C_GREEN 345
+$homeSub = New-Title $pgHome (T "حالة الجهاز") (T "نظرة سريعة على أداء جهازك")
+$gDisk = New-GaugeCard $pgHome 8 82 (T "مساحة القرص C:") "EDA2"
+$gRam  = New-GaugeCard $pgHome 352 82 (T "الذاكرة RAM") "E964"
+$cStat = New-Card $pgHome 8 296 330 112
+[void](New-CardLabel $cStat (Glyph "E74D") 18 18 (New-Object Drawing.Font($IconFont, 13)) $C_GREEN)
+[void](New-CardLabel $cStat (T "إجمالي ما تم توفيره") 46 16 (New-Object Drawing.Font("Segoe UI Semibold", 11)) $C_TEXT)
+$statBig = New-CardLabel $cStat "" 18 44 (New-Object Drawing.Font("Segoe UI Semibold", 18)) $C_GREEN
+$statSub = New-CardLabel $cStat "" 20 82 $null $C_MUTED
+$cSys = New-Card $pgHome 352 296 330 112
+[void](New-CardLabel $cSys (Glyph "E770") 18 18 (New-Object Drawing.Font($IconFont, 13)) $C_GREEN)
+[void](New-CardLabel $cSys (T "النظام") 46 16 (New-Object Drawing.Font("Segoe UI Semibold", 11)) $C_TEXT)
+$sysBig = New-CardLabel $cSys "" 18 46 (New-Object Drawing.Font("Segoe UI Semibold", 12.5)) $C_TEXT
+$sysSub = New-CardLabel $cSys "" 20 82 $null $C_MUTED
+$btnQuick = New-Btn $pgHome (T "فحص وتنظيف سريع") 8 424 $C_GREEN 674; $btnQuick.Height = 54; $btnQuick.Radius = 14; $btnQuick.Font = New-Object Drawing.Font("Segoe UI Semibold", 12.5)
+$btnQuick.ForeColor = $(if ($Settings.Theme -eq "light") { [Drawing.Color]::White } else { $C_SIDE })
 $btnQuick.Add_Click({ Show-Page "clean"; $btnScan.PerformClick() })
 
 function Update-Dashboard {
     $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
-    $used = $d.Size - $d.FreeSpace; $pct = [int](100 * $used / $d.Size)
-    $cardDisk.Value.Text = "$pct%"; $cardDisk.Bar.Value = $pct
-    $cardDisk.Detail.Text = (T "فاضي ") + (Format-Size $d.FreeSpace) + (T " من ") + (Format-Size $d.Size)
-    $cardDisk.Value.ForeColor = $(if ($pct -gt 85) { $C_RED } elseif ($pct -gt 70) { $C_ORANGE } else { $C_GREEN })
+    $pct = [int](100 * ($d.Size - $d.FreeSpace) / $d.Size)
+    $gDisk.Gauge.Value = $pct; $gDisk.Gauge.Bar = Get-LevelColor $pct; $gDisk.Gauge.Sub = (T "مستخدمة")
+    $gDisk.Big.Text = Format-Size $d.FreeSpace; $gDisk.Line1.Text = (T "فاضية"); $gDisk.Line2.Text = (T "من ") + (Format-Size $d.Size)
     $os = Get-CimInstance Win32_OperatingSystem
     $tot = $os.TotalVisibleMemorySize * 1KB; $free = $os.FreePhysicalMemory * 1KB; $rp = [int](100 * ($tot - $free) / $tot)
-    $cardRam.Value.Text = "$rp%"; $cardRam.Bar.Value = $rp; $cardRam.Detail.Text = (T "مستخدم ") + (Format-Size ($tot - $free)) + (T " من ") + (Format-Size $tot)
-    $cardRam.Value.ForeColor = $(if ($rp -gt 85) { $C_RED } elseif ($rp -gt 70) { $C_ORANGE } else { $C_GREEN })
+    $gRam.Gauge.Value = $rp; $gRam.Gauge.Bar = Get-LevelColor $rp; $gRam.Gauge.Sub = (T "مستخدمة")
+    $gRam.Big.Text = Format-Size ($tot - $free); $gRam.Line1.Text = (T "مستخدمة"); $gRam.Line2.Text = (T "من ") + (Format-Size $tot)
     $s = Get-Stats
-    $cardStat.Value.Text = Format-Size $s.TotalFreed; $cardStat.Value.ForeColor = $C_GREEN; $cardStat.Bar.Visible = $false
-    $cardStat.Detail.Text = ((T "عدد مرات التنظيف: {0}  |  آخر مرة: {1}") -f ($($s.Cleans)), ($($s.LastClean)))
+    $statBig.Text = Format-Size $s.TotalFreed
+    $statSub.Text = ((T "عدد مرات التنظيف: {0}  |  آخر مرة: {1}") -f ($($s.Cleans)), ($($s.LastClean)))
     $up = (Get-Date) - $os.LastBootUpTime
-    $cardSys.Value.Text = ($os.Caption -replace 'Microsoft ', ''); $cardSys.Value.Font = F 13 $true; $cardSys.Bar.Visible = $false
-    $cardSys.Detail.Text = (T "شغال من: {0} يوم و {1} ساعة") -f $up.Days, $up.Hours
+    $sysBig.Text = ($os.Caption -replace 'Microsoft ', '')
+    $sysSub.Text = (T "شغال من: {0} يوم و {1} ساعة") -f $up.Days, $up.Hours
 }
-
 # ========== التنظيف ==========
 $clean = New-Page "clean"
 $cleanSub = New-Title $clean (T "تنظيف الملفات الزائدة") (T "اختار الفئات واضغط فحص")
@@ -443,7 +785,7 @@ foreach ($k in $categories.Keys) {
     $it = New-Object Windows.Forms.ListViewItem($k); [void]$it.SubItems.Add("—"); [void]$it.SubItems.Add("—")
     $it.Checked = -not ($categories[$k].Admin -and -not $isAdmin); [void]$lvClean.Items.Add($it)
 }
-$barClean = New-Object Windows.Forms.ProgressBar; $barClean.Location = New-Object Drawing.Point(10, 470); $barClean.Size = New-Object Drawing.Size(694, 10); $barClean.Anchor = "Bottom,Left,Right"; $clean.Controls.Add($barClean)
+$barClean = New-Object CPUI.FlatBar; $barClean.BackColor = $C_BG; $barClean.Track = [CPUI.Gfx]::Mix($C_BG, $C_TEXT, 0.1); $barClean.Bar = $C_GREEN; $barClean.Location = New-Object Drawing.Point(10, 470); $barClean.Size = New-Object Drawing.Size(694, 10); $barClean.Anchor = "Bottom,Left,Right"; $clean.Controls.Add($barClean)
 $btnScan  = New-Btn $clean (T "فحص") 10 495 $C_BLUE; $btnScan.Anchor = "Bottom,Left"
 $btnClean = New-Btn $clean (T "تنظيف") 190 495 $C_GREEN; $btnClean.Anchor = "Bottom,Left"; $btnClean.Enabled = $false
 $chkDns = New-Object Windows.Forms.CheckBox; $chkDns.Text = (T "مسح كاش DNS كمان"); $chkDns.Checked = $true; $chkDns.AutoSize = $true
@@ -719,13 +1061,13 @@ function Show-Leftovers($apps) {
         $dlg.BackColor = $C_BG; $dlg.ForeColor = $C_TEXT; $dlg.Font = F 10 $false; $dlg.RightToLeft = $RTL; $dlg.RightToLeftLayout = $IsRTL
         $info = New-Object Windows.Forms.Label; $info.Text = (T "علّم اللي عايز تمسحه. الفولدرات بتروح سلة المحذوفات، ومفاتيح الريجستري بيتعملها نسخة احتياطية الأول.")
         $info.ForeColor = $C_MUTED; $info.AutoSize = $true; $info.Location = New-Object Drawing.Point(12, 12); $dlg.Controls.Add($info)
-        $lv = New-Object Windows.Forms.ListView; $lv.View = "Details"; $lv.CheckBoxes = $true; $lv.FullRowSelect = $true; $lv.BorderStyle = "None"
+        $lv = New-Object CPUI.ThemedList; Set-ListTheme $lv; $lv.CheckBoxes = $true
         $lv.BackColor = $C_PANEL; $lv.ForeColor = $C_TEXT; $lv.RightToLeftLayout = $IsRTL; $lv.Location = New-Object Drawing.Point(12, 40); $lv.Size = New-Object Drawing.Size(820, 350)
         [void]$lv.Columns.Add((T "البرنامج"), 180); [void]$lv.Columns.Add((T "النوع"), 80); [void]$lv.Columns.Add((T "المسار"), 540)
         foreach ($x in $items) { $it = New-Object Windows.Forms.ListViewItem($x.App); [void]$it.SubItems.Add($x.Type); [void]$it.SubItems.Add($x.Path); $it.Tag = $x; $it.Checked = [bool]$x.Sure; [void]$lv.Items.Add($it) }
         $dlg.Controls.Add($lv)
-        $bDel = New-Object Windows.Forms.Button; $bDel.Text = (T "مسح المحدد"); $bDel.Size = New-Object Drawing.Size(160, 40); $bDel.Location = New-Object Drawing.Point(12, 405)
-        $bDel.FlatStyle = "Flat"; $bDel.BackColor = $C_RED; $bDel.ForeColor = [Drawing.Color]::White; $dlg.Controls.Add($bDel)
+        $bDel = New-Object CPUI.FlatButton; $bDel.Text = (T "مسح المحدد"); $bDel.Size = New-Object Drawing.Size(160, 40); $bDel.Location = New-Object Drawing.Point(12, 405)
+        $bDel.BackColor = $C_RED; $bDel.ForeColor = [Drawing.Color]::White; $dlg.Controls.Add($bDel)
         $bDel.Add_Click({
             $sel = @($lv.CheckedItems); if ($sel.Count -eq 0) { $dlg.Close(); return }
             if ([Windows.Forms.MessageBox]::Show(((T "هيتم مسح {0} عنصر. متأكد؟") -f ($($sel.Count))), (T "تأكيد"), "YesNo", "Warning") -ne "Yes") { return }
@@ -911,11 +1253,15 @@ $btnSetSave.Add_Click({
     $form.Close()
 })
 # ========== التحديث ==========
-$btnUpd = New-Object Windows.Forms.Button; $btnUpd.FlatStyle = "Flat"; $btnUpd.FlatAppearance.BorderSize = 0; $btnUpd.Visible = $false
-$btnUpd.BackColor = $C_BLUE; $btnUpd.ForeColor = [Drawing.Color]::White; $btnUpd.Font = F 9 $true; $btnUpd.Size = New-Object Drawing.Size(180, 26)
-$btnUpd.Location = New-Object Drawing.Point(15, 82); $btnUpd.Cursor = "Hand"; $side.Controls.Add($btnUpd)
+$btnUpd = New-Object CPUI.FlatButton; $btnUpd.Visible = $false; $btnUpd.Radius = 8
+$btnUpd.BackColor = $C_BLUE; $btnUpd.ForeColor = [Drawing.Color]::White; $btnUpd.Font = F 9 $true; $btnUpd.Size = New-Object Drawing.Size(196, 28)
+$btnUpd.Location = New-Object Drawing.Point(17, 66); $btnUpd.Cursor = "Hand"; $side.Controls.Add($btnUpd)
 $Update = $null
 
+function Get-Sha256($path) {
+    $sha = [Security.Cryptography.SHA256]::Create(); $fs = [IO.File]::OpenRead($path)
+    try { return ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace "-", "") } finally { $fs.Dispose(); $sha.Dispose() }
+}
 function Test-UpdateConfigured { return ($UpdateUrl -and $UpdateUrl -notlike "__*") }
 function Check-Update($manual) {
     if (-not (Test-UpdateConfigured)) { if ($manual) { [Windows.Forms.MessageBox]::Show((T "التحديث التلقائي لسه متضبطلوش رابط."), "CleanPro PRO") | Out-Null }; return }
@@ -942,6 +1288,7 @@ $btnUpd.Add_Click({
     # متثبت ولا Portable؟
     $reg = Get-ItemProperty "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\CleanProPRO" -ErrorAction SilentlyContinue
     $installed = $reg -and $reg.InstallLocation -and ((Resolve-Path $reg.InstallLocation -ErrorAction SilentlyContinue).Path -eq (Resolve-Path $AppDir).Path)
+    if (-not $installed -and $AppPath -like "*powershell*.exe") { $installed = $true }  # تشغيل من السكريبت: منبدّلش powershell.exe أبدًا
     if ($installed) { $dl = $m.setup; $sha = $m.setupSha256; $name = "CleanPro-PRO-Setup-$($m.version).exe" } else { $dl = $m.exe; $sha = $m.exeSha256; $name = "CleanPro-PRO-$($m.version).exe" }
     $script:UpdTarget = Join-Path $env:TEMP $name; $script:UpdInstalled = $installed; $script:UpdSha = $sha
     $btnUpd.Enabled = $false; $btnUpd.Text = (T "بينزّل التحديث...")
@@ -954,7 +1301,7 @@ $btnUpd.Add_Click({
         $res = "$(@($r)[0])"
         $fail = { param($msg) Remove-Item $script:UpdTarget -ErrorAction SilentlyContinue; $btnUpd.Enabled = $true; $btnUpd.Text = ((T "تحديث متاح: v{0}") -f ($($script:Update.version))); [Windows.Forms.MessageBox]::Show($msg, "CleanPro PRO", "OK", "Error") | Out-Null }
         if ($res -ne "ok") { & $fail ((T "فشل التنزيل:`n{0}") -f ($res)); return }
-        $hash = (Get-FileHash $script:UpdTarget -Algorithm SHA256).Hash
+        $hash = Get-Sha256 $script:UpdTarget
         if (-not $script:UpdSha -or $hash -ne $script:UpdSha.ToUpper()) { & $fail (T "الملف اللي نزل مش مطابق (SHA256 غلط)، فمش هثبّته."); return }
         if ($script:UpdInstalled) {
             Start-Process $script:UpdTarget "-silent -run"
@@ -967,5 +1314,5 @@ $btnUpd.Add_Click({
         $form.Close()
     }
 })
-$form.Add_Shown({ Load-Procs; Load-Startup; Load-Apps; Show-Page "home"; if ($Settings.AutoUpdate) { Check-Update $false } })
+$form.Add_Shown({ [CPUI.Gfx]::DarkTitleBar($form.Handle, ($Settings.Theme -ne "light")); Load-Procs; Load-Startup; Load-Apps; Show-Page "home"; if ($Settings.AutoUpdate) { Check-Update $false } })
 [void]$form.ShowDialog()
