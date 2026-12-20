@@ -16,7 +16,7 @@ catch { $DataDir = Join-Path $R "CleanPro"; if (-not (Test-Path $DataDir)) { New
 $StatsFile = Join-Path $DataDir "stats.json"; $StartupBackup = Join-Path $DataDir "startup-backup.json"
 
 # ---------- التحديث التلقائي ----------
-$AppVersion = "3.2.0"
+$AppVersion = "3.2.1"
 # رابط ملف version.json على الإنترنت. ممكن تغيّره من غير إعادة بناء بملف update-url.txt جنب البرنامج
 $UpdateUrl = "https://github.com/ahmedattya95/CleanPro-PRO/releases/latest/download/version.json"
 $urlFile = Join-Path $AppDir "update-url.txt"; if (Test-Path $urlFile) { $UpdateUrl = (Get-Content $urlFile -Raw).Trim() }
